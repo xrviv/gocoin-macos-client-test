@@ -1,4 +1,5 @@
 # Test only: rebuilds the macOS client of Gocoin 1.12.1 and compares it with the official file.
+# Version 2: links for macOS 13.0, as the official client is. Run 1 differed only in that.
 # Started by hand, uses no secrets, and the job's GitHub token has no permissions.
 name: Gocoin 1.12.1 macOS client test
 
@@ -26,6 +27,8 @@ env:
   CLIENT_XCODE: /Applications/Xcode_26.5.app
   CLIENT_CLANG: clang-2100.1.1.101
   CLIENT_LD: "1267"
+  # The client that run 1 built with own-libgmp, before the minimum macOS version was set
+  RUN1_SHA256: bad9778fef43218821b3cea353f30ac11749fef9ec591ade5f13f8c6a50c0e2f
   HOMEBREW_NO_AUTO_UPDATE: "1"
   HOMEBREW_NO_INSTALL_UPGRADE: "1"
   HOMEBREW_NO_INSTALL_CLEANUP: "1"
@@ -59,25 +62,21 @@ jobs:
           }
 
           # The developer used Apple's Command Line Tools, and that path is inside the client.
-          # Puts the compiler and SDK of an Xcode there; "image" puts the image's own copy back.
+          # Puts the compiler and SDK of an Xcode there.
           use_tools() {
             [ -d "$CLT_IMAGE" ] || sudo mv "$CLT" "$CLT_IMAGE"
             sudo rm -rf "$CLT"
-            if [ "$1" = image ]; then
-              sudo cp -a "$CLT_IMAGE" "$CLT"
-            else
-              sudo mkdir -p "$CLT/usr" "$CLT/SDKs/MacOSX.sdk"
-              sudo cp -a "$1/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/." "$CLT/usr/"
-              sudo cp -a "$1/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/." "$CLT/SDKs/MacOSX.sdk/"
-              # make, git and the xcrun library are not in an Xcode toolchain
-              for d in bin lib libexec share; do
-                sudo mkdir -p "$CLT/usr/$d"
-                for f in "$CLT_IMAGE/usr/$d"/*; do
-                  [ -e "$f" ] || continue
-                  [ -e "$CLT/usr/$d/${f##*/}" ] || sudo cp -a "$f" "$CLT/usr/$d/"
-                done
+            sudo mkdir -p "$CLT/usr" "$CLT/SDKs/MacOSX.sdk"
+            sudo cp -a "$1/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/." "$CLT/usr/"
+            sudo cp -a "$1/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/." "$CLT/SDKs/MacOSX.sdk/"
+            # make, git and the xcrun library are not in an Xcode toolchain
+            for d in bin lib libexec share; do
+              sudo mkdir -p "$CLT/usr/$d"
+              for f in "$CLT_IMAGE/usr/$d"/*; do
+                [ -e "$f" ] || continue
+                [ -e "$CLT/usr/$d/${f##*/}" ] || sudo cp -a "$f" "$CLT/usr/$d/"
               done
-            fi
+            done
             sudo xcode-select -s "$CLT"
             xcrun -k
             show_tools "$1"
@@ -165,6 +164,9 @@ jobs:
           		}
           	}
           	fmt.Println("identical parts:", same, "of", len(ao))
+          	if same == len(ao) && len(bo) == len(ao) {
+          		fmt.Println("all parts are identical: the difference is in the file header or the padding")
+          	}
           }
           EOF
 
@@ -172,7 +174,7 @@ jobs:
         run: |
           . "$RUNNER_TEMP/t/env.sh"
           sw_vers; sysctl -n machdep.cpu.brand_string; df -h /
-          for x in "$LIB_XCODE" "$CLIENT_XCODE" /Applications/Xcode_26.6.app; do
+          for x in "$LIB_XCODE" "$CLIENT_XCODE"; do
             export DEVELOPER_DIR="$x/Contents/Developer"
             show_tools "$x"
           done
@@ -245,42 +247,46 @@ jobs:
           [ -z "$(git status --porcelain)" ] || { git status --porcelain; exit 1; }
           cd client
 
-          # $1 = name of this try; returns 0 on a match
-          try() {
-            GOCACHE="$T/cache-$1" CGO_ENABLED=1 GOAMD64=v3 go build -x -ldflags=-extldflags=-Wl,-dead_strip_dylibs \
-              -o "$OUT/client-$1" . 2> "$OUT/client-$1.log" || { tail -40 "$OUT/client-$1.log"; say "$1: BUILD FAILED"; return 1; }
-            rm -rf "$T/cache-$1"
-            sum=$(shasum -a 256 "$OUT/client-$1" | cut -c1-64)
-            if [ "$sum" = "$CLIENT_SHA256" ]; then say "$1: MATCH $sum"; return 0; fi
-            say "$1: DIFFERENT $sum"
-            say "  Go build ID official $(go tool buildid "$T/official-client")"
-            say "  Go build ID ours     $(go tool buildid "$OUT/client-$1")"
-            CGO_ENABLED=0 go run "$T/cmp.go" "$T/official-client" "$OUT/client-$1" | tee -a "$OUT/summary.txt"
-            return 1
-          }
-
           use_tools "$CLIENT_XCODE"
           need_clang "$CLIENT_CLANG"
           header d98d65819fa0eeda6334c838666d7405 SDKs/MacOSX.sdk/usr/include/pthread.h
           header 3d0c06785d9f6367bf8af617fa81283d SDKs/MacOSX.sdk/usr/include/_stdlib.h
-          if try xcode-26.5; then exit 0; fi
 
           # The path stored in libgmp goes into the Go build ID. Homebrew's is /usr/local/opt/...,
-          # a libgmp built by hand has /usr/local/lib/...
+          # the official client needs /usr/local/lib/..., as a libgmp built by hand has
           brew unlink gmp
           cp "$(brew --prefix gmp)/lib/libgmp.10.dylib" "$T/libgmp.10.dylib"
           chmod u+w "$T/libgmp.10.dylib"
           install_name_tool -id /usr/local/lib/libgmp.10.dylib "$T/libgmp.10.dylib"
           sudo cp "$T/libgmp.10.dylib" /usr/local/lib/libgmp.10.dylib
           sudo ln -sf libgmp.10.dylib /usr/local/lib/libgmp.dylib
-          if try own-libgmp; then exit 0; fi
-          sudo rm /usr/local/lib/libgmp.10.dylib /usr/local/lib/libgmp.dylib
-          brew link gmp
 
-          # The image's own Command Line Tools (26.6) have the same compiler version
-          use_tools image
-          if clang_is "$CLIENT_CLANG" && try image-tools; then exit 0; fi
-          say "No try matched."
+          # $1 = name of the output file
+          build() {
+            GOCACHE="$T/cache" CGO_ENABLED=1 GOAMD64=v3 go build -x -ldflags=-extldflags=-Wl,-dead_strip_dylibs \
+              -o "$OUT/client-$1" . 2> "$OUT/client-$1.log" || { tail -40 "$OUT/client-$1.log"; say "$1: BUILD FAILED"; exit 1; }
+            sum=$(shasum -a 256 "$OUT/client-$1" | cut -c1-64)
+            say "$1: $sum, minimum macOS $(otool -l "$OUT/client-$1" | awk '$1 == "minos" { print $2 }')"
+          }
+
+          # First the same build as in run 1. It compiles everything for the default macOS version.
+          build default-macos
+          if [ "$sum" = "$RUN1_SHA256" ]; then say "  same file as in run 1"; else say "  OTHER file than in run 1"; fi
+
+          # Then only the link step again, for macOS 13.0. Go takes the compiled packages from its cache.
+          # Set for the whole build, 13.0 would change the C objects and with them the Go build ID.
+          export MACOSX_DEPLOYMENT_TARGET=13.0
+          build macos-13.0
+          unset MACOSX_DEPLOYMENT_TARGET
+
+          if [ "$sum" = "$CLIENT_SHA256" ]; then
+            say "MATCH: macos-13.0 is the official client"
+          else
+            say "DIFFERENT: macos-13.0 is not the official client"
+            say "  Go build ID official $(go tool buildid "$T/official-client")"
+            say "  Go build ID ours     $(go tool buildid "$OUT/client-macos-13.0")"
+            CGO_ENABLED=0 go run "$T/cmp.go" "$T/official-client" "$OUT/client-macos-13.0" | tee -a "$OUT/summary.txt"
+          fi
 
       - name: Summary
         if: always()
