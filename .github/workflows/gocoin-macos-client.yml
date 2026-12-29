@@ -1,0 +1,296 @@
+# Test only: rebuilds the macOS client of Gocoin 1.12.1 and compares it with the official file.
+# Started by hand, uses no secrets, and the job's GitHub token has no permissions.
+name: Gocoin 1.12.1 macOS client test
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: gocoin-macos-client
+
+defaults:
+  run:
+    shell: /bin/bash --noprofile --norc -eo pipefail {0}
+
+env:
+  GOCOIN_COMMIT: 4f62f0f218e8bc9ce4382efa870fd640f024acf5
+  # The only Bitcoin Core copy whose 49 library files have the MD5s stored in the official client
+  BITCOIN_COMMIT: 1ed3de5a6d97b7c1ea58f4e03e67b846515ba843
+  ARCHIVE_SHA256: 91a1add3468446d1bdbeb707ccbbc8e80bbb7547a4f7fc960a4381ad9b468dc8
+  CLIENT_SHA256: 9d8fca696f970b8ab1c441be8a6926f6b0a8895b78f08181cee1f3e838f2ecf1
+  GO_SHA256: 830cfc7aa9cac957f03908131bee2a0e0e5d5b22f1596e2b5dcdd8740e1ee597
+  LIB_XCODE: /Applications/Xcode_26.2.app
+  LIB_CLANG: clang-1700.6.3.2
+  CLIENT_XCODE: /Applications/Xcode_26.5.app
+  CLIENT_CLANG: clang-2100.1.1.101
+  CLIENT_LD: "1267"
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_UPGRADE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+
+jobs:
+  client:
+    runs-on: macos-26-intel
+    timeout-minutes: 75
+    steps:
+      - name: Helpers
+        run: |
+          mkdir -p "$RUNNER_TEMP/t/out"
+          cat > "$RUNNER_TEMP/t/env.sh" <<'EOF'
+          T="$RUNNER_TEMP/t"; OUT="$T/out"
+          CLT=/Library/Developer/CommandLineTools
+          CLT_IMAGE=/Library/Developer/CommandLineTools.image
+          export PATH=/usr/local/go/bin:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin
+          export GOTOOLCHAIN=local
+          unset SDKROOT DEVELOPER_DIR CPATH LIBRARY_PATH MACOSX_DEPLOYMENT_TARGET CC CXX CFLAGS CPPFLAGS LDFLAGS
+          unset GOROOT GOFLAGS CGO_CFLAGS CGO_CPPFLAGS CGO_CXXFLAGS CGO_LDFLAGS
+
+          say() { echo "$*" | tee -a "$OUT/summary.txt"; }
+
+          show_tools() {
+            local c l
+            c=$(clang --version)
+            l=$(ld -v 2>&1) || true
+            say "$1"
+            say "  ${c%%$'\n'*}"
+            say "  ${l%%$'\n'*}"
+          }
+
+          # The developer used Apple's Command Line Tools, and that path is inside the client.
+          # Puts the compiler and SDK of an Xcode there; "image" puts the image's own copy back.
+          use_tools() {
+            [ -d "$CLT_IMAGE" ] || sudo mv "$CLT" "$CLT_IMAGE"
+            sudo rm -rf "$CLT"
+            if [ "$1" = image ]; then
+              sudo cp -a "$CLT_IMAGE" "$CLT"
+            else
+              sudo mkdir -p "$CLT/usr" "$CLT/SDKs/MacOSX.sdk"
+              sudo cp -a "$1/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/." "$CLT/usr/"
+              sudo cp -a "$1/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/." "$CLT/SDKs/MacOSX.sdk/"
+              # make, git and the xcrun library are not in an Xcode toolchain
+              for d in bin lib libexec share; do
+                sudo mkdir -p "$CLT/usr/$d"
+                for f in "$CLT_IMAGE/usr/$d"/*; do
+                  [ -e "$f" ] || continue
+                  [ -e "$CLT/usr/$d/${f##*/}" ] || sudo cp -a "$f" "$CLT/usr/$d/"
+                done
+              done
+            fi
+            sudo xcode-select -s "$CLT"
+            xcrun -k
+            show_tools "$1"
+            say "  SDK $(xcrun --show-sdk-version) in $(xcrun --show-sdk-path)"
+            [ "$(xcrun --show-sdk-path)" = "$CLT/SDKs/MacOSX.sdk" ] || { say "STOP: wrong SDK folder"; exit 1; }
+          }
+
+          # No "clang | grep -q": with pipefail that can fail although the text is there
+          clang_is() {
+            case "$(clang --version)" in *"($1)"*) return 0 ;; esac
+            return 1
+          }
+          need_clang() { clang_is "$1" || { say "STOP: expected $1"; exit 1; }; }
+
+          # MD5 of an Apple header, as stored in the official client
+          header() {
+            if [ "$(md5 -q "$CLT/$2")" = "$1" ]; then say "  same header: $2"; else say "  OTHER header: $2"; fi
+          }
+          EOF
+
+          cat > "$RUNNER_TEMP/t/cmp.go" <<'EOF'
+          package main
+
+          import (
+          	"bytes"
+          	"crypto/sha256"
+          	"debug/macho"
+          	"fmt"
+          	"os"
+          )
+
+          func parts(name string) (order []string, m map[string][]byte) {
+          	f, err := macho.Open(name)
+          	if err != nil {
+          		fmt.Println(err)
+          		os.Exit(1)
+          	}
+          	m = map[string][]byte{}
+          	add := func(k string, b []byte) {
+          		for _, dup := m[k]; dup; _, dup = m[k] {
+          			k += "+"
+          		}
+          		order = append(order, k)
+          		m[k] = b
+          	}
+          	for i, l := range f.Loads {
+          		add(fmt.Sprintf("load command %d", i), l.Raw())
+          	}
+          	for _, s := range f.Sections {
+          		var b []byte
+          		if s.Offset != 0 {
+          			b, _ = s.Data()
+          		}
+          		add(s.Seg+","+s.Name, b)
+          	}
+          	if s := f.Segment("__LINKEDIT"); s != nil {
+          		b, _ := s.Data()
+          		add("__LINKEDIT", b)
+          	}
+          	return
+          }
+
+          func main() {
+          	ao, a := parts(os.Args[1])
+          	bo, b := parts(os.Args[2])
+          	same := 0
+          	for _, k := range ao {
+          		y, ok := b[k]
+          		if ok && bytes.Equal(a[k], y) {
+          			same++
+          			continue
+          		}
+          		n := 0
+          		for i := range a[k] {
+          			if i >= len(y) || a[k][i] != y[i] {
+          				n++
+          			}
+          		}
+          		fmt.Printf("differs: %-30s official %d bytes %x, ours %d bytes %x, %d bytes differ\n",
+          			k, len(a[k]), sha256.Sum256(a[k]), len(y), sha256.Sum256(y), n)
+          	}
+          	for _, k := range bo {
+          		if _, ok := a[k]; !ok {
+          			fmt.Println("only in ours:", k)
+          		}
+          	}
+          	fmt.Println("identical parts:", same, "of", len(ao))
+          }
+          EOF
+
+      - name: 1. Compiler versions (stops if one is wrong)
+        run: |
+          . "$RUNNER_TEMP/t/env.sh"
+          sw_vers; sysctl -n machdep.cpu.brand_string; df -h /
+          for x in "$LIB_XCODE" "$CLIENT_XCODE" /Applications/Xcode_26.6.app; do
+            export DEVELOPER_DIR="$x/Contents/Developer"
+            show_tools "$x"
+          done
+          export DEVELOPER_DIR="$LIB_XCODE/Contents/Developer"
+          need_clang "$LIB_CLANG"
+          export DEVELOPER_DIR="$CLIENT_XCODE/Contents/Developer"
+          need_clang "$CLIENT_CLANG"
+          case "$(ld -v 2>&1)" in
+            *"ld-$CLIENT_LD"*) ;;
+            *) say "NOTE: the official client was linked with ld $CLIENT_LD, this Xcode has another one" ;;
+          esac
+
+      - name: Download the official client and Go 1.27.5
+        run: |
+          . "$RUNNER_TEMP/t/env.sh"
+          cd "$T"
+          curl -fsSL --retry 3 -o official.tar.gz https://github.com/piotrnar/gocoin/releases/download/1.12.1/gocoin-1.12.1-macos-amd64.tar.gz
+          echo "$ARCHIVE_SHA256  official.tar.gz" | shasum -a 256 -c
+          tar -xzf official.tar.gz
+          cp gocoin-1.12.1-macos-amd64/client official-client
+          echo "$CLIENT_SHA256  official-client" | shasum -a 256 -c
+          curl -fsSL --retry 3 -o go.tar.gz https://go.dev/dl/go1.27.5.darwin-amd64.tar.gz
+          echo "$GO_SHA256  go.tar.gz" | shasum -a 256 -c
+          sudo rm -rf /usr/local/go
+          sudo tar -C /usr/local -xzf go.tar.gz
+          go version
+
+      - name: Install the build tools
+        run: |
+          . "$RUNNER_TEMP/t/env.sh"
+          for f in m4 autoconf automake libtool gmp; do
+            brew list --versions "$f" || brew install "$f" || brew install --build-from-source "$f"
+          done
+          brew list --versions m4 autoconf automake libtool gmp | tee -a "$OUT/summary.txt"
+          ls -l /usr/local/lib/libgmp*
+          otool -D /usr/local/lib/libgmp.dylib
+
+      - name: 2. Build libsecp256k1 with Xcode 26.2
+        run: |
+          . "$RUNNER_TEMP/t/env.sh"
+          use_tools "$LIB_XCODE"
+          need_clang "$LIB_CLANG"
+          header 2c44e821a2b1951cde2eb0fb2e656867 usr/lib/clang/17/include/__stddef_size_t.h
+          header 77fc5e91653260959605f129691cf9b1 SDKs/MacOSX.sdk/usr/include/_types/_uint64_t.h
+          header 408854bf044de8817de416b1bc5ecdcb SDKs/MacOSX.sdk/usr/include/_stdio.h
+          header 1ff1e04bc418b1c4bb5edfe9e395b8c0 SDKs/MacOSX.sdk/usr/include/malloc/_malloc.h
+          header eb9e401b3b97107c79f668bcc91916e5 SDKs/MacOSX.sdk/usr/include/i386/_types.h
+          sudo mkdir -p /Users/piotr
+          sudo chown "$(id -un)" /Users/piotr
+          mkdir -p /Users/piotr/DEV/bitcoin
+          cd /Users/piotr/DEV/bitcoin
+          git init -q
+          git fetch -q --depth 1 https://github.com/bitcoin/bitcoin "$BITCOIN_COMMIT"
+          git checkout -q FETCH_HEAD
+          [ "$(git rev-parse HEAD)" = "$BITCOIN_COMMIT" ]
+          cd src/secp256k1
+          { ./autogen.sh && ./configure --enable-module-schnorrsig --enable-experimental && make -j4 && sudo make install; } > "$OUT/libsecp256k1.log" 2>&1 ||
+            { tail -40 "$OUT/libsecp256k1.log"; exit 1; }
+          cp /usr/local/lib/libsecp256k1.a "$OUT/"
+          say "libsecp256k1.a $(shasum -a 256 /usr/local/lib/libsecp256k1.a | cut -c1-64)"
+
+      - name: 3 and 4. Build the client and compare
+        run: |
+          . "$RUNNER_TEMP/t/env.sh"
+          mkdir -p /Users/piotr/gocoin-rel
+          git clone -q https://github.com/piotrnar/gocoin /Users/piotr/gocoin-rel/src
+          cd /Users/piotr/gocoin-rel/src
+          git checkout -q "$GOCOIN_COMMIT"
+          cp client/speedups/sipasec.go client/
+          [ -z "$(git status --porcelain)" ] || { git status --porcelain; exit 1; }
+          cd client
+
+          # $1 = name of this try; returns 0 on a match
+          try() {
+            GOCACHE="$T/cache-$1" CGO_ENABLED=1 GOAMD64=v3 go build -x -ldflags=-extldflags=-Wl,-dead_strip_dylibs \
+              -o "$OUT/client-$1" . 2> "$OUT/client-$1.log" || { tail -40 "$OUT/client-$1.log"; say "$1: BUILD FAILED"; return 1; }
+            rm -rf "$T/cache-$1"
+            sum=$(shasum -a 256 "$OUT/client-$1" | cut -c1-64)
+            if [ "$sum" = "$CLIENT_SHA256" ]; then say "$1: MATCH $sum"; return 0; fi
+            say "$1: DIFFERENT $sum"
+            say "  Go build ID official $(go tool buildid "$T/official-client")"
+            say "  Go build ID ours     $(go tool buildid "$OUT/client-$1")"
+            CGO_ENABLED=0 go run "$T/cmp.go" "$T/official-client" "$OUT/client-$1" | tee -a "$OUT/summary.txt"
+            return 1
+          }
+
+          use_tools "$CLIENT_XCODE"
+          need_clang "$CLIENT_CLANG"
+          header d98d65819fa0eeda6334c838666d7405 SDKs/MacOSX.sdk/usr/include/pthread.h
+          header 3d0c06785d9f6367bf8af617fa81283d SDKs/MacOSX.sdk/usr/include/_stdlib.h
+          if try xcode-26.5; then exit 0; fi
+
+          # The path stored in libgmp goes into the Go build ID. Homebrew's is /usr/local/opt/...,
+          # a libgmp built by hand has /usr/local/lib/...
+          brew unlink gmp
+          cp "$(brew --prefix gmp)/lib/libgmp.10.dylib" "$T/libgmp.10.dylib"
+          chmod u+w "$T/libgmp.10.dylib"
+          install_name_tool -id /usr/local/lib/libgmp.10.dylib "$T/libgmp.10.dylib"
+          sudo cp "$T/libgmp.10.dylib" /usr/local/lib/libgmp.10.dylib
+          sudo ln -sf libgmp.10.dylib /usr/local/lib/libgmp.dylib
+          if try own-libgmp; then exit 0; fi
+          sudo rm /usr/local/lib/libgmp.10.dylib /usr/local/lib/libgmp.dylib
+          brew link gmp
+
+          # The image's own Command Line Tools (26.6) have the same compiler version
+          use_tools image
+          if clang_is "$CLIENT_CLANG" && try image-tools; then exit 0; fi
+          say "No try matched."
+
+      - name: Summary
+        if: always()
+        run: |
+          { echo '<pre>'; cat "$RUNNER_TEMP/t/out/summary.txt"; echo '</pre>'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the files for 7 days
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gocoin-macos-client-run-${{ github.run_number }}
+          path: ${{ runner.temp }}/t/out
+          retention-days: 7
