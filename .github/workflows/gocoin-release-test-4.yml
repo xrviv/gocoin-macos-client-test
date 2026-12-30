@@ -1,0 +1,259 @@
+# Test only: run 4, the release scripts with the changes of the Gocoin developer. "1.12.3" here is a test tag on
+# today's source, not the real release. Started by hand, uses no secrets, publishes nothing, signs nothing.
+name: Gocoin release script test 4
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: gocoin-release-test
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  COMMIT: b7334ad168c4dd7c4b7cbd517706b67febe73eb7
+
+jobs:
+  source:
+    name: 1. Source with the release scripts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - run: |
+          git clone -q https://github.com/piotrnar/gocoin gocoin
+          cd gocoin
+          git checkout -q 34d705f3f71240f89072dda1cd85af4683bfd70b
+          # 1. The developer's patch from issue 72, unchanged
+          curl -fsSL -o ../developer.patch https://github.com/user-attachments/files/36978791/release-scripts-patch.txt
+          echo '9075b9a25fbb90c783ebe98e4d108b8e764b6aaa6b0d316f8246a3280f95a89f  ../developer.patch' | sha256sum -c
+          git apply --index ../developer.patch
+          # 2. Our additions
+          cat > ../additions.patch <<'END_OF_FILE'
+          diff --git a/changelog.txt b/changelog.txt
+          index 823e151d..9456b1ea 100644
+          --- a/changelog.txt
+          +++ b/changelog.txt
+          @@ -22,0 +23 @@
+          +* Release: the archives are made with the scripts from the folder "release", so anyone can rebuild them and get the same files; there is a separate archive for Macs with Apple Silicon (macos-arm64), the hashes of all the archives are in one signed sha256sum.txt.asc published next to them, and the archives have the www folder instead of www.tar.gz (www.zip)
+          diff --git a/release/in-container.sh b/release/in-container.sh
+          index 75b8341a..97370a41 100644
+          --- a/release/in-container.sh
+          +++ b/release/in-container.sh
+          @@ -43,0 +44,5 @@ for d in *; do
+          +      # A client left over from another release, or for the other processor, must not get into the archive
+          +      info=$(go version -m $in/client-$arch 2>&1) || true
+          +      for want in GOOS=darwin "GOARCH=$arch" "vcs.revision=$(git -C /gocoin rev-parse HEAD)" vcs.modified=false; do
+          +        grep -qF "$want" <<< "$info" || { echo "STOP: client-$arch was not built from this release: no $want"; exit 1; }
+          +      done
+          diff --git a/release/macos-client.sh b/release/macos-client.sh
+          index b052dffe..6f7661af 100755
+          --- a/release/macos-client.sh
+          +++ b/release/macos-client.sh
+          @@ -21,2 +21,2 @@ export PATH=$work/go/bin:/usr/bin:/bin:/usr/sbin:/sbin
+          -unset SDKROOT CPATH C_INCLUDE_PATH LIBRARY_PATH CC CXX GOROOT GOOS GOARCH GOEXPERIMENT GOFIPS140 GOWORK GO111MODULE \
+          -  CGO_CPPFLAGS CGO_CXXFLAGS CGO_LDFLAGS
+          +unset SDKROOT CPATH C_INCLUDE_PATH LIBRARY_PATH CC CXX GOROOT GOOS GOARCH GOARM64 GOEXPERIMENT GOFIPS140 GOWORK \
+          +  GO111MODULE CGO_CPPFLAGS CGO_CXXFLAGS CGO_LDFLAGS
+          END_OF_FILE
+          git apply --index --unidiff-zero ../additions.patch
+          [ "$(git write-tree)" = 572198411012849bdacb764fd58070e9bfa70dab ] || { echo "STOP: not the same files as in the branch for the pull request"; exit 1; }
+          # 3. Only for this test: the version number and the tag of a release
+          sed -i 's/"1.12.3pre"/"1.12.3"/' version.go
+          GIT_AUTHOR_DATE=2026-12-30T00:00:00Z GIT_COMMITTER_DATE=2026-12-30T00:00:00Z \
+            git -c core.hooksPath=/dev/null -c user.name=test -c user.email=test@example.invalid commit -qam 'test: release scripts'
+          git tag 1.12.3
+          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "STOP: other commit than in our own test: $(git rev-parse HEAD)"; exit 1; }
+          git bundle create -q ../source.bundle refs/tags/1.12.3
+          echo "Source: commit $COMMIT, tag 1.12.3 (a test, not the real release)" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: source
+          path: source.bundle
+          retention-days: 7
+
+  macos:
+    name: 2. macOS clients on an Intel Mac
+    needs: source
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    env:
+      XCODE: /Applications/Xcode_26.5.app/Contents/Developer
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: source
+      - name: Build both clients with Xcode
+        run: |
+          git clone -q -b 1.12.3 source.bundle gocoin
+          mkdir clients again tools
+          export DEVELOPER_DIR=$XCODE
+          (cd clients && ../gocoin/release/macos-client.sh 1.12.3)
+          echo '### macOS clients' >> "$GITHUB_STEP_SUMMARY"
+          for a in amd64 arm64; do
+            f=clients/client-$a
+            echo "- $a: $(shasum -a 256 $f | cut -c1-64), $(lipo -archs $f), $(otool -l $f | awk '$1 == "minos" { print "macOS " $2 }') or newer" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-clients
+          path: clients
+          retention-days: 7
+      - name: Build again, with other settings in the shell and another library in /usr/local/lib
+        continue-on-error: true
+        run: |
+          export DEVELOPER_DIR=$XCODE CGO_LDFLAGS=-L/opt/local/lib GOARM64=v9.0 GOAMD64=v1 GOEXPERIMENT=nogreenteagc CC=gcc
+          lib=/usr/local/lib/libsecp256k1.a
+          sudo mkdir -p /usr/local/lib
+          echo other | sudo tee $lib
+          (cd again && ../gocoin/release/macos-client.sh 1.12.3 ../source.bundle)
+          if [ "$(cat $lib)" = other ]; then r=OK; else r=FAILED; fi
+          echo "- /usr/local/lib is not touched: $r" | tee -a "$GITHUB_STEP_SUMMARY"
+          for a in amd64 arm64; do
+            if cmp clients/client-$a again/client-$a; then r=SAME; else r="DIFFERENT $(shasum -a 256 again/client-$a | cut -c1-64)"; fi
+            echo "- Second build, with other settings in the shell, $a: $r" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Build with the same compiler in the folder of the Command Line Tools
+        continue-on-error: true
+        run: |
+          # The developer's Mac may use the Command Line Tools. Their folder gets the compiler and SDK of Xcode 26.5
+          C=/Library/Developer/CommandLineTools
+          sudo mv $C $C.image
+          sudo mkdir -p $C/usr $C/SDKs/MacOSX.sdk
+          sudo cp -a "$XCODE/Toolchains/XcodeDefault.xctoolchain/usr/." $C/usr/
+          sudo cp -a "$XCODE/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/." $C/SDKs/MacOSX.sdk/
+          for d in bin lib libexec share; do # git and the xcrun library are not in an Xcode toolchain
+            sudo mkdir -p $C/usr/$d
+            for f in $C.image/usr/$d/*; do
+              [ ! -e "$f" ] || [ -e "$C/usr/$d/${f##*/}" ] || sudo cp -a "$f" $C/usr/$d/
+            done
+          done
+          sudo xcode-select -s $C
+          xcrun -k
+          xcrun --show-sdk-path
+          (cd tools && ../gocoin/release/macos-client.sh 1.12.3)
+          for a in amd64 arm64; do
+            if cmp clients/client-$a tools/client-$a; then r=SAME; else r="DIFFERENT $(shasum -a 256 tools/client-$a | cut -c1-64)"; fi
+            echo "- Folder of the Command Line Tools, $a: $r" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: macos-other
+          path: |
+            again
+            tools
+          if-no-files-found: ignore
+          retention-days: 7
+
+  archives:
+    name: 3. All archives with Docker
+    needs: [source, macos]
+    if: ${{ !cancelled() && needs.source.result == 'success' }} # without the macOS clients there are two archives
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: source
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: macos-clients
+          path: clients
+      - run: |
+          git clone -q -b 1.12.3 source.bundle gocoin
+          docker --version
+          if [ -f clients/client-arm64 ]; then macos=clients; else macos=; fi
+          gocoin/release/release.sh 1.12.3 $macos 2>&1 | tee build.log
+          O=gocoin-1.12.3-release
+          { grep -E '^[0-9a-f]{64}  [^ ]+/' build.log; cat $O/sha256sum.txt; } > all.txt
+          { echo '### sha256 of every program and archive'; echo '<pre>'; cat all.txt; echo '</pre>'; } | tee -a "$GITHUB_STEP_SUMMARY"
+          (cd $O && sha256sum -c sha256sum.txt)
+          # The sha256 values from our own build with Podman on another computer
+          cat > expected <<'END_OF_FILE'
+          9add8f0d16ee02616b321573823254fc4cf63dedfe48a678e5c93f2a78b1184a  gocoin-1.12.3-linux-amd64/balio
+          930450e8bf0205de04c617fdc16ad524344b754b6a78d62891eda89afbe0d2ad  gocoin-1.12.3-linux-amd64/client
+          dcc19ae4650dfdf22c4ad34ecc5777918c9085529dad0391891bf85f75ee2f6b  gocoin-1.12.3-linux-amd64/wallet
+          6ff890e2958976fd679f7a1304ee09cc972517e92bb594cc4d50d020eaf16fd9  gocoin-1.12.3-macos-amd64/balio
+          645d9a928011a9ad8a0e0e65cb8b9c649c495a291f26bf91fb5402d0847c3b78  gocoin-1.12.3-macos-amd64/wallet
+          b19fa28ad923a182591cfc761b989d9c63b9083d316bc4e758570f60961359f8  gocoin-1.12.3-macos-arm64/balio
+          e63529eba9d6be0d8c3731e6cb71c7e750208e8a9f766544a9bfc1b784937b99  gocoin-1.12.3-macos-arm64/wallet
+          e57abe0334dbd737cf7ecc45e9613e84e08d2be0b992977d4930a3174d13566e  gocoin-1.12.3-win/balio.exe
+          ef696fca8670545014685618a5574fcce487e16a416d8fc95567af8e9a872f71  gocoin-1.12.3-win/client.exe
+          1715afd4d17ff2960db2681635f3b8b8d0ed6083d2fd903f13021c34c41f34ca  gocoin-1.12.3-win/wallet.exe
+          cf65f3671d28bf07aa5bd3a1850be96971a05bcd97b2c563918c80b45b347196  gocoin-1.12.3-linux-amd64.tar.gz
+          3b104a1603863dd43c10ffc186ddc1d9a20154102f221603b75f65b793a4e089  gocoin-1.12.3-win.zip
+          END_OF_FILE
+          echo '### Compared with our own build' >> "$GITHUB_STEP_SUMMARY"
+          while read -r hash name; do
+            if grep -qxF "$hash  $name" all.txt; then r=SAME; else r=DIFFERENT; fi
+            echo "- $name: $r" | tee -a "$GITHUB_STEP_SUMMARY"
+          done < expected
+          # Addresses of a test wallet, made by the Linux wallet. The next job compares the other systems with them
+          tar -xzf $O/gocoin-1.12.3-linux-amd64.tar.gz
+          cd gocoin-1.12.3-linux-amd64
+          printf 'only a test' | ./wallet$EXE -stdin -type 4 -hdpath "m/84'/0'/0'/0/0" -n 100 -l > wallet.log 2>&1 || true
+          mkdir ../addresses
+          cp wallet.txt ../addresses/linux.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archives
+          path: gocoin-1.12.3-release
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: addresses
+          path: addresses
+          retention-days: 7
+
+  start:
+    name: 4. Start the programs
+    needs: archives
+    if: ${{ !cancelled() && needs.archives.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-26, folder: macos-arm64, cpu: arm64, exe: '' }
+          - { os: macos-26-intel, folder: macos-amd64, cpu: x86_64, exe: '' }
+          - { os: windows-2025, folder: win, cpu: x86_64, exe: .exe }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      FOLDER: gocoin-1.12.3-${{ matrix.folder }}
+      CPU: ${{ matrix.cpu }}
+      EXE: ${{ matrix.exe }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: archives
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: addresses
+      - run: |
+          ok() { if "$@"; then echo OK; else echo FAILED; touch failed; fi; }
+          say() { echo "- $*" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          both() { grep -q "$1" "$3" && grep -q "$2" "$3"; }
+          same() { [ -s "$1" ] && cmp <(tr -d '\r' < "$1") <(tr -d '\r' < "$2"); }
+          top=$PWD
+          if [ "$FOLDER" = gocoin-1.12.3-win ]; then unzip -q $FOLDER.zip; else tar -xzf $FOLDER.tar.gz; fi
+          cd $FOLDER
+          echo "### $FOLDER, started on ${{ matrix.os }} ($(uname -m))" | tee -a "$GITHUB_STEP_SUMMARY"
+          say "Processor of this computer is $CPU: $(ok test "$(uname -m)" = $CPU)"
+          if [ "$CPU" = arm64 ]; then
+            for p in client wallet balio; do say "$p is only for arm64, signature valid: $(ok eval "[ \"\$(lipo -archs $p)\" = arm64 ] && codesign -v $p")"; done
+          fi
+          ./balio$EXE > balio.log 2>&1 || true
+          say "balio starts: $(ok grep -q 'Gocoin BalIO version 1.12.3' balio.log)"
+          printf 'only a test' | ./wallet$EXE -stdin -type 4 -hdpath "m/84'/0'/0'/0/0" -n 100 -l > wallet.log 2>&1 || true
+          say "wallet starts: $(ok grep -q 'Gocoin Wallet version 1.12.3' wallet.log)"
+          say "wallet makes the same 100 addresses as on Linux: $(ok same wallet.txt "$top/linux.txt")"
+          (sleep 15; echo i; sleep 4; echo quit; sleep 5) | ./client$EXE -t -d data > client.log 2>&1 || echo "exit $?" >> client.log
+          say "client starts with libsecp256k1, takes a command, shuts down: $(ok both 'Using libsecp256k1' 'Blockchain closed' client.log)"
+          head -60 balio.log wallet.log client.log
+          [ ! -e failed ]
